@@ -142,6 +142,8 @@ def main() -> int:
     ap.add_argument("--data-file", default=DATA_FILE)
     ap.add_argument("--policy", choices=["truncate", "drop"], default=OVERLENGTH_POLICY)
     ap.add_argument("--no-save", action="store_true", help="stats only")
+    ap.add_argument("--name", default="am_sft",
+                    help="dataset name prefix (Phase 3 arms: e.g. p3_B_cod); default unchanged")
     args = ap.parse_args()
 
     if args.max_len != 16_384:
@@ -313,6 +315,8 @@ def main() -> int:
 
     log_dir = Path(LOG_DIR); log_dir.mkdir(parents=True, exist_ok=True)
     tag = f"L{args.max_len}_n{args.limit}_{args.policy}"
+    if args.name != "am_sft":                 # Phase 3 arms: keep default names unchanged
+        tag = f"{args.name}_{tag}"
     (log_dir / f"stats_{tag}.json").write_text(json.dumps(stats, indent=2))
     with open(log_dir / f"per_example_{tag}.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(per_ex[0].keys()))
@@ -320,7 +324,7 @@ def main() -> int:
 
     if not args.no_save and keep:
         from datasets import Dataset
-        out = Path(OUT_DIR) / f"am_sft_{tag}"
+        out = Path(OUT_DIR) / (f"am_sft_{tag}" if args.name == "am_sft" else tag)
         Dataset.from_list(keep).save_to_disk(str(out))
         (out / "prep_stats.json").write_text(json.dumps(stats, indent=2))
         print(f"saved {len(keep)} examples -> {out}")
