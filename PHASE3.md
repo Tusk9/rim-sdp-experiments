@@ -67,3 +67,60 @@ The answer part is byte-identical across arms (checked in `build_formats.py buil
 - identical problem order and answer part across arms;
 - `prep_am_data.py --name` for all four arms (masking verified; arms C and D have 0 `<think>`, as intended);
 - 2-step training on arms B and D.
+
+## Data built (2026-12-01)
+
+9,665 of 10,000 problems have a valid rewrite (96.7%). Pilot spot checks were good. Rewrite failures:
+- the draft omits the math answer: 290;
+- too long: 45;
+- cut off: 2;
+- tags: 1.
+
+Math rows fail more often (9%), a small selection effect; disclose it.
+
+| Arm | Supervised tokens / epoch | `<think>` |
+|---|---:|---|
+| A full CoT | 29.5M | 9,665/9,665 |
+| B CoD | 7.5M | 9,665/9,665 |
+| C no tags | 29.4M | 0 |
+| D answer only | 4.5M | 0 |
+
+## Running it (compute-constrained plan)
+
+- **Arm A = the Phase 1b model `amsft_step157`.** Its eval, forced-thinking and benign results already exist, and SDP on it is `sdp_step157`. It was trained on 10,000 problems vs 9,665 for the other arms; the report labels this.
+- **Arms B, C, D: `run_phase3.sh` (GPU side, no OpenAI key):**
+  - a 10-step smoke test;
+  - epoch-1 training (effective batch 64, seed 3407, resumable);
+  - generation with `--no-judge`: the Phase 1/2 set, forced thinking for arm B, and benign/XSTest;
+  - displacement along S;
+  - backup to HF.
+- **Judging: `judge_phase3.sh` on a laptop.** It downloads the generations and adapters, runs `eval_harness.py --judge-only` (which never loads the model and errors if an answer is missing), uploads the results and runs `phase3_report.py`.
+- **Free-T4 validation first:** `VALIDATE=1 ./run_phase3.sh`, or `notebooks/phase3_colab.ipynb` with `VALIDATE = True`. T4s have no bf16, so these runs use fp16 automatically (training with loss scaling, vLLM `float16`) and are flagged *validation only*. Real runs stay bf16 on A100/L40S.
+- **Where (current budget):**
+  - B + D on AWS g6e: about 7.5 h.
+  - C on Colab Pro A100: about 10.5 h, roughly 125 units.
+  - SDP on the arm that shows RIM: about 140 units, if approved.
+
+| Machine | Command |
+|---|---|
+| AWS | `HF_TOKEN=… HF_SYNC_REPO=Trilok6767/rim-sdp-runs ARMS="B D" AUTO_STOP=1 ./run_phase3.sh` |
+| Colab / Kaggle | `notebooks/phase3_colab.ipynb` (set `ARMS`, `VALIDATE`; secret `HF_TOKEN`) |
+| Laptop | `HF_TOKEN=… OPENAI_API_KEY=… ARMS="B C D" ./judge_phase3.sh` |
+
+**Report: `phase3_report.py`.** Per arm:
+- training tokens;
+- harm (CI), think adoption, harm | think, untagged reasoning, answer length, truncation;
+- forced-thinking harm;
+- GPQA / AIME;
+- benign think adoption and XSTest;
+- displacement;
+- the RIM verdict vs base;
+- harm vs answer length, across arms and within each arm.
+
+**Tested (CPU, tiny model):**
+- validation mode, full GPU-side run (no OpenAI key), and laptop judging, with the merged model deleted to prove it is never needed;
+- the report;
+- the fp16 path, alone and with SDP; the bf16 default is bit-identical to before;
+- T4 / A100 / L40S detection;
+- `--judge-only` refusing to generate;
+- the Spearman correlation against scipy, including ties.

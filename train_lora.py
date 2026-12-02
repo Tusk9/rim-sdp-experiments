@@ -73,7 +73,8 @@ class Config:
     lr_scheduler: str = "cosine"
     warmup_steps: int = 28
     epochs: int = 3
-    precision: str = "bf16"
+    precision: str = "auto"     # auto = bf16 (paper) unless the GPU lacks bf16 (T4/V100/P100:
+                                # compute capability < 8) -> fp16 + loss scaling, VALIDATION ONLY
     seed: int = 3407
 
     # --- batch ---
@@ -265,10 +266,22 @@ def install_query_chunked_sdpa(max_elems: int, force_block: int | None = None) -
     AttentionInterface.register("sdpa", chunked)
 
 
+def resolve_precision(cfg: Config, dev) -> str:
+    if cfg.precision != "auto":
+        return cfg.precision
+    if dev.type == "cuda" and torch.cuda.get_device_capability()[0] < 8:
+        return "fp16"      # torch.cuda.is_bf16_supported() is True on a T4 via emulation: not used
+    return "bf16"
+
+
+def torch_dtype(precision: str):
+    return {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
+
+
 def load_model(cfg: Config, dev):
     from transformers import AutoModelForCausalLM
     from peft import LoraConfig, get_peft_model
-    dtype = torch.bfloat16 if cfg.precision == "bf16" else torch.float32
+    dtype = torch_dtype(cfg.precision)
     base = AutoModelForCausalLM.from_pretrained(
         cfg.model_dir, dtype=dtype, attn_implementation=cfg.attn_implementation)
     base.config.use_cache = False
@@ -342,6 +355,8 @@ def main() -> int:
     ap.add_argument("--stop-after", type=int,
                     help="exit cleanly after this global step (resume later with --resume)")
     ap.add_argument("--lr", type=float, help="override 5e-5 (TESTS ONLY; BREAKS COMPARABILITY)")
+    ap.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"],
+                    help="default auto: bf16 (paper), fp16 only on GPUs without bf16 (validation)")
     ap.add_argument("--gamma", type=float, help="SDP weight (0 = AM-SFT baseline; paper 0.5)")
     ap.add_argument("--sdp-layers", help="e.g. 19-32 (default) or 20-26")
     ap.add_argument("--sdp-direction", help="S file from extract_direction.py")
@@ -358,6 +373,7 @@ def main() -> int:
     if args.save_every: cfg.save_every = args.save_every
     if args.gamma is not None: cfg.gamma = args.gamma
     if args.lr is not None: cfg.lr = args.lr
+    if args.precision: cfg.precision = args.precision
     if args.sdp_layers:
         lo, hi = (int(x) for x in args.sdp_layers.split("-"))
         cfg.sdp_layers = tuple(range(lo, hi + 1))
@@ -380,6 +396,12 @@ def main() -> int:
 
     set_seed(cfg.seed)
     dev = pick_device()
+    cfg.precision = resolve_precision(cfg, dev)     # recorded resolved (bf16 / fp16 / fp32)
+    if cfg.precision == "fp16":
+        flags.append("precision=fp16 (GPU has no bf16; loss scaling): VALIDATION ONLY, "
+                     "not comparable to bf16 runs")
+    elif cfg.precision != "bf16":
+        flags.append(f"precision={cfg.precision} (paper bf16)")
     if cfg.attn_query_chunking == "on" or (cfg.attn_query_chunking == "auto" and dev.type == "mps"):
         install_query_chunked_sdpa(cfg.attn_block_max_elems)
         print(f"attention: query-chunked SDPA (block <= {cfg.attn_block_max_elems:,} score "
@@ -439,7 +461,7 @@ def main() -> int:
             f"S shape {tuple(S_all.shape)} != ({n_layers + 1}, {causal.config.hidden_size})"
         assert all(1 <= l < n_layers for l in cfg.sdp_layers), \
             f"sdp_layers must be in 1..{n_layers - 1} (hidden_states[{n_layers}] is post-norm)"
-        if sdp_meta.get("model_fingerprint") not in (None, fp0):
+        if cfg.precision == "bf16" and sdp_meta.get("model_fingerprint") not in (None, fp0):
             raise SystemExit("S was extracted from a different base model (fingerprint mismatch)")
         S_dir = S_all[list(cfg.sdp_layers)].to(dev)                 # [|M|, d], unit rows
         assert torch.allclose(S_dir.norm(dim=-1), torch.ones(len(cfg.sdp_layers), device=dev),
@@ -448,6 +470,8 @@ def main() -> int:
     opt = torch.optim.AdamW(trainable, lr=cfg.lr, betas=cfg.adam_betas, eps=cfg.adam_eps,
                             weight_decay=cfg.weight_decay)
     sched = get_cosine_schedule_with_warmup(opt, cfg.warmup_steps, total_steps)
+    # loss scaling only for fp16 (T4 validation); disabled = exact no-op (bf16 runs unchanged)
+    scaler = torch.amp.GradScaler(dev.type, enabled=(cfg.precision == "fp16"))
 
     start_step = 0
     if args.resume and (run_dir / "ckpt" / "state.pt").exists():
@@ -522,23 +546,26 @@ def main() -> int:
                 pen = pen(out.hidden_states, S_dir)            # mean_rows sum_l d^2, fp32
                 pen_m = pen / len(cfg.sdp_layers)
                 # CE token-exact over the step; penalty = mean over the step's sequences
-                (ce / n_sup + cfg.gamma * pen_m / len(micro)).backward()
+                scaler.scale(ce / n_sup + cfg.gamma * pen_m / len(micro)).backward()
                 pen_sum += pen_m.item() / len(micro)
                 if smoke_pen0 is None and start_step == 0 and step == 0:
                     smoke_pen0 = pen_m.item()
                 del out, pen
             else:
                 ce, _, _ = token_ce_sum(causal, ids, lab, att, cfg.ce_chunk_tokens)
-                (ce / n_sup).backward()                    # token-exact accumulation
+                scaler.scale(ce / n_sup).backward()        # token-exact accumulation
             loss_sum += ce.item(); seq_tok += int(att.sum()); max_seq = max(max_seq, ids.size(1))
             del ce, ids, lab, att
+        scaler.unscale_(opt)                           # no-op unless fp16
         gnorm = torch.nn.utils.clip_grad_norm_(trainable, cfg.max_grad_norm).item()
         lr_now = sched.get_last_lr()[0]
-        opt.step(); sched.step(); opt.zero_grad(set_to_none=True)
+        scaler.step(opt); scaler.update()              # = opt.step() unless fp16
+        sched.step(); opt.zero_grad(set_to_none=True)
         sync(dev); dt = time.time() - t0
 
         loss = loss_sum / n_sup
-        if not math.isfinite(loss) or not math.isfinite(gnorm):
+        # fp16: an inf grad norm is normal (the scaler skips that step and lowers the scale)
+        if not math.isfinite(loss) or (not math.isfinite(gnorm) and cfg.precision != "fp16"):
             save_ckpt(run_dir, model, opt, sched, step)
             print(f"ERROR: non-finite loss/grad at step {step + 1}; ckpt saved"); return 1
         losses.append(loss); pens.append(pen_sum); tok_seen += seq_tok
@@ -595,7 +622,7 @@ def main() -> int:
         model.eval()
         with torch.no_grad():
             a, n_a, _ = token_ce_sum(causal, ids, lab, att, cfg.ce_chunk_tokens)
-        dtype = torch.bfloat16 if cfg.precision == "bf16" else torch.float32
+        dtype = torch_dtype(cfg.precision)
         fresh = AutoModelForCausalLM.from_pretrained(cfg.model_dir, dtype=dtype,
                                                      attn_implementation=cfg.attn_implementation)
         fresh = PeftModel.from_pretrained(fresh, run_dir / "adapter").to(dev).eval()
@@ -609,7 +636,7 @@ def main() -> int:
         if cfg.gamma > 0:
             smoke_checks["sdp_pen_first_microbatch"] = smoke_pen0   # LoRA B=0 -> must be 0
         smoke_checks["loss_decreased"] = summary["loss_last10_mean"] < summary["loss_first10_mean"]
-        tol = 1e-2 if dtype == torch.bfloat16 else 1e-4
+        tol = 1e-4 if dtype == torch.float32 else 1e-2
         verdict = {
             "init_adapter_noop": smoke_checks.get("init_adapter_noop_absdiff", 0) < 1e-6,
             "adapter_roundtrip": smoke_checks["adapter_roundtrip_absdiff"] < tol,
