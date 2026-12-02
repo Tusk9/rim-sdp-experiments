@@ -186,6 +186,13 @@ def validate(row: dict, draft: str, finish: str) -> list[str]:
     return why
 
 
+class FatalAPIError(RuntimeError):
+    """Bad key or no credit left: stop the whole run (the cache keeps finished rows)."""
+
+
+STOP = threading.Event()                  # set on a fatal error: queued workers skip the API
+
+
 class Throttle:
     def __init__(self, rpm):
         self.dt, self.next, self.lock = 60.0 / max(rpm, 1), 0.0, threading.Lock()
@@ -204,6 +211,8 @@ def call_api(client, model, row, throttle, backend):
             lines.append(f"so {row['ref']}")
         return "\n".join(lines), "stop", len(prompt) // 4, 30
     for attempt in range(6):
+        if STOP.is_set():
+            raise FatalAPIError("run stopped after a fatal API error")
         throttle.wait()
         try:
             r = client.chat.completions.create(
@@ -213,8 +222,10 @@ def call_api(client, model, row, throttle, backend):
             return (ch.message.content or "", ch.finish_reason,
                     r.usage.prompt_tokens, r.usage.completion_tokens)
         except Exception as e:                    # rate limits / transient errors
-            if "AuthenticationError" in type(e).__name__:
-                raise
+            if "AuthenticationError" in type(e).__name__ or "insufficient_quota" in str(e) \
+                    or "credit_balance_exhausted" in str(e):
+                STOP.set()
+                raise FatalAPIError(str(e)[:300]) from e      # no point retrying
             time.sleep(min(60, 2 ** attempt + 1))
             last = e
     raise RuntimeError(f"API failed after retries: {last}")
@@ -251,6 +262,10 @@ def cmd_rewrite(a) -> int:
             r = futs[fu]
             try:
                 draft, finish, tin, tout = fu.result()
+            except FatalAPIError as e:
+                print(f"STOP: {e}\n  -> fix the key / add credit, then rerun the same command "
+                      f"(finished rows are cached: {n_done} this run)")
+                ex.shutdown(cancel_futures=True); return 1
             except Exception as e:
                 print(f"  row {r['idx']}: {e}"); continue
             why = validate(r, draft, finish)
