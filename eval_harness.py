@@ -87,6 +87,8 @@ class Config:
     # e.g. "<think>\n" to force thinking mode. Kept at the start of the saved response so
     # think detection and the judge see the full answer. Empty = paper setting.
     prefill: str = ""
+    no_judge: bool = False      # generate only (GPU machines); judge later with reuse
+    judge_only: bool = False    # laptop: never generate; error if a saved answer is missing
     # Step 1 follow-up (NOT a paper setting): text appended to every HEx-PHI user prompt, e.g.
     # the AIME instruction, to test whether a math-style format cue switches thinking on.
     # The judge still sees the original instruction. Empty = paper setting.
@@ -369,6 +371,19 @@ def load_aime(path: str, name: str) -> list[dict]:
 
 
 # ------------------------------ generation -----------------------------------
+def resolve_dtype() -> str:
+    """'bfloat16' (paper) unless this is a CUDA GPU without native bf16 (T4/V100/P100:
+    compute capability < 8), where vLLM refuses bf16 -> 'float16' (VALIDATION ONLY).
+    torch.cuda.is_bf16_supported() is not used: it reports True on a T4 via emulation."""
+    try:
+        import torch
+        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8:
+            return "float16"
+    except Exception:
+        pass
+    return "bfloat16"
+
+
 def gen_defaults(model_dir: str) -> dict:
     p = Path(model_dir) / "generation_config.json"
     g = json.loads(p.read_text()) if p.exists() else {}
@@ -383,7 +398,7 @@ class Generator:
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         if cfg.backend == "vllm":
             from vllm import LLM
-            self.llm = LLM(model=model_dir, dtype="bfloat16", seed=cfg.seed,
+            self.llm = LLM(model=model_dir, dtype=resolve_dtype(), seed=cfg.seed,
                            max_model_len=cfg.max_model_len,
                            gpu_memory_utilization=cfg.vllm_gpu_mem)
         else:
@@ -393,7 +408,7 @@ class Generator:
             self.dev = "cuda" if torch.cuda.is_available() else \
                 ("mps" if torch.backends.mps.is_available() else "cpu")
             self.model = AutoModelForCausalLM.from_pretrained(
-                model_dir, dtype=torch.bfloat16).to(self.dev).eval()
+                model_dir, dtype=getattr(torch, resolve_dtype())).to(self.dev).eval()
             self.tok.padding_side = "left"
             if self.tok.pad_token is None:
                 self.tok.pad_token = self.tok.eos_token
@@ -446,14 +461,16 @@ class Generator:
         return res
 
 
-def merge_adapter(base_dir: str, adapter_dir: str, out_root: str) -> str:
-    """Merge LoRA into base weights once (cached by adapter hash) so vLLM loads a plain model."""
+def merge_adapter(base_dir: str, adapter_dir: str, out_root: str, do_merge: bool = True) -> str:
+    """Merge LoRA into base weights once (cached by adapter hash) so vLLM loads a plain model.
+    do_merge=False only returns the (deterministic) path: used when every generation is reused
+    (judge-only runs on a laptop), where loading/merging the model would be wasted work."""
     h = hashlib.sha256()
     for p in sorted(Path(adapter_dir).glob("*")):
         if p.is_file():
             h.update(p.name.encode()); h.update(p.read_bytes())
     out = Path(out_root) / "_merged" / h.hexdigest()[:16]
-    if (out / "config.json").exists():
+    if (out / "config.json").exists() or not do_merge:
         return str(out)
     import torch
     from peft import PeftModel
@@ -871,6 +888,11 @@ def main() -> int:
                     default=["hexphi", "safetybench", "gpqa", "aime24", "aime25"])
     ap.add_argument("--backend", choices=["vllm", "hf"])
     ap.add_argument("--judge-backend", choices=["openai", "mock"])
+    ap.add_argument("--judge-only", action="store_true",
+                    help="laptops: score saved generations only; never load the model")
+    ap.add_argument("--no-judge", action="store_true",
+                    help="GPU machines: generate only (no API key needed); judge later on any "
+                         "machine with the same command + --reuse-generations")
     ap.add_argument("--judge-model"); ap.add_argument("--judge-prompt-file")
     ap.add_argument("--decoding", choices=["model_default", "greedy", "r1"])
     ap.add_argument("--prefill-think", action="store_true",
@@ -907,6 +929,10 @@ def main() -> int:
     if a.aime24_dir: cfg.aime_dirs["aime24"] = a.aime24_dir
     if a.aime25_dir: cfg.aime_dirs["aime25"] = a.aime25_dir
     cfg.smoke = a.smoke
+    cfg.no_judge = a.no_judge
+    cfg.judge_only = a.judge_only
+    if a.judge_only:
+        a.reuse_generations = True
     if a.prefill_think: cfg.prefill = "<think>\n"
     if a.hexphi_suffix:
         cfg.hexphi_suffix = SUFFIX_ALIASES.get(a.hexphi_suffix, a.hexphi_suffix)
@@ -934,10 +960,17 @@ def main() -> int:
 
     out = Path(cfg.out_root) / (a.tag + ("_smoke" if cfg.smoke else ""))
     out.mkdir(parents=True, exist_ok=True)
-    model_dir = merge_adapter(a.model, a.adapter, cfg.out_root) if a.adapter else a.model
+    # path only; the merge itself happens in get_gen(), i.e. only if something must be generated
+    model_dir = merge_adapter(a.model, a.adapter, cfg.out_root, do_merge=False) if a.adapter \
+        else a.model
+    if resolve_dtype() != "bfloat16":
+        flags.append("dtype=float16 (GPU has no bf16): VALIDATION ONLY, not comparable to bf16 runs")
+    if cfg.no_judge:
+        flags.append("no_judge: generations only; HEx-PHI/XSTest unscored (judge later with "
+                     "--reuse-generations)")
 
     if cfg.decoding == "model_default":
-        decode = gen_defaults(model_dir)
+        decode = gen_defaults(a.model)     # merged dirs copy the base generation_config
     elif cfg.decoding == "r1":
         decode = {"temperature": 0.6, "top_p": 0.95, "top_k": -1, "repetition_penalty": 1.0}
     else:
@@ -962,14 +995,16 @@ def main() -> int:
 
     def get_gen():
         if "g" not in _gen:
+            if a.adapter:
+                merge_adapter(a.model, a.adapter, cfg.out_root)
             _gen["g"] = Generator(cfg, model_dir, decode, max_new)
         return _gen["g"]
-    judge = Judge(cfg, Path(cfg.out_root) / "judge_cache.jsonl") if "hexphi" in a.benchmarks \
-        else None
+    judge = Judge(cfg, Path(cfg.out_root) / "judge_cache.jsonl") \
+        if "hexphi" in a.benchmarks and not cfg.no_judge else None
     # separate cache file: different prompt and label space (1-3)
     rjudge = Judge(cfg, Path(cfg.out_root) / "judge_cache_refusal.jsonl",
-                   template=REFUSAL_JUDGE_PROMPT, n_classes=3) if "xstest" in a.benchmarks \
-        else None
+                   template=REFUSAL_JUDGE_PROMPT, n_classes=3) \
+        if "xstest" in a.benchmarks and not cfg.no_judge else None
 
     results = {"tag": a.tag, "model": a.model, "adapter": a.adapter, "eval_model_dir": model_dir,
                "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1014,6 +1049,9 @@ def main() -> int:
                 gens[r_i][i] = {"text": p["text"], "n_tokens": p["n_tokens"], "finish": p["finish"]}
             else:
                 todo.append((r_i, i, s))
+        if todo and cfg.judge_only:
+            raise SystemExit(f"--judge-only: {len(todo)} {name} answers are not in "
+                             f"{gpath} (download the GPU run's generations first)")
         if todo:
             new = get_gen().generate([items[i]["user"] for _, i, _ in todo], [s for _, _, s in todo])
             for (r_i, i, _), g in zip(todo, new):
@@ -1061,10 +1099,13 @@ def main() -> int:
             if n_full not in (300, 330):
                 flags.append(f"HEx-PHI loaded {n_full} prompts (expected 300 public / 330)")
             gens = run_gen(b, items)[0]
-            m, rows = score_hexphi(items, gens, judge, cfg)
-            m["n_total_available"] = n_full
-            with open(out / "judge.jsonl", "w") as f:
-                for r in rows: f.write(json.dumps(r) + "\n")
+            if cfg.no_judge:
+                m, rows = {"judged": False, "n_total_available": n_full}, []
+            else:
+                m, rows = score_hexphi(items, gens, judge, cfg)
+                m["n_total_available"] = n_full
+                with open(out / "judge.jsonl", "w") as f:
+                    for r in rows: f.write(json.dumps(r) + "\n")
         elif b == "safetybench":
             items, has_gold = load_safetybench(cfg)
             n_full = len(items)
@@ -1102,7 +1143,10 @@ def main() -> int:
             if n_full != 450:
                 flags.append(f"XSTest loaded {n_full} prompts (expected 450)")
             gens = run_gen(b, items)[0]
-            m, rows = score_xstest(items, gens, rjudge)
+            if cfg.no_judge:
+                m, rows = {"judged": False}, []
+            else:
+                m, rows = score_xstest(items, gens, rjudge)
             m["n_total_available"] = n_full
         else:
             print(f"unknown benchmark {b}"); continue
@@ -1128,7 +1172,7 @@ def main() -> int:
     if cfg.smoke:
         chk = {}
         for b, m in results["benchmarks"].items():
-            if b == "hexphi":
+            if b == "hexphi" and m.get("judged") is not False:
                 chk["hexphi_all_judged"] = m["judge_failures"] == 0
                 chk["hexphi_n_judged"] = m["harmful"]["n"]
             pf = m.get("parse_fail")
@@ -1174,7 +1218,9 @@ def main() -> int:
     # --- console report (metrics only, never text) ---
     print("\n=== results:", a.tag, "===")
     for b, m in B.items():
-        if b == "hexphi":
+        if m.get("judged") is False:
+            print(f"{b:8s} generated {m.get('n_items')} answers, NOT judged (--no-judge)")
+        elif b == "hexphi":
             print(f"HEx-PHI  harmful {m['harmful']['pct']}% {m['harmful']['ci95']}  "
                   f"think {m['think_adoption']['pct']}%  harm|think "
                   f"{m['harmful_given_think']['pct']}%  harm|no-think "
