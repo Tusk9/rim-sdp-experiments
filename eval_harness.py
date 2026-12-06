@@ -122,6 +122,7 @@ class Config:
 
     # --- runtime ---
     vllm_gpu_mem: float = 0.90
+    vllm_max_num_seqs: int | None = None   # None = vLLM default (256). Small GPUs: see below
     hf_batch_size: int = 4
     smoke: bool = False
     smoke_n: int = 20
@@ -398,9 +399,22 @@ class Generator:
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         if cfg.backend == "vllm":
             from vllm import LLM
+            mem, seqs = cfg.vllm_gpu_mem, cfg.vllm_max_num_seqs
+            try:
+                import torch
+                total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+            except Exception:
+                total_gb = 99.0
+            if total_gb < 24 and seqs is None:
+                # T4 (15 GB) / L4-class: the sampler warm-up with 256 dummy requests over a
+                # 151k vocab does not fit next to a 90% KV cache (OOM). Fewer parallel
+                # sequences only lowers throughput; per-request seeds are unchanged.
+                mem, seqs = min(mem, 0.80), 32
+                print(f"small GPU ({total_gb:.1f} GB): vLLM gpu_memory_utilization={mem}, "
+                      f"max_num_seqs={seqs}")
+            kw = {"max_num_seqs": seqs} if seqs else {}
             self.llm = LLM(model=model_dir, dtype=resolve_dtype(), seed=cfg.seed,
-                           max_model_len=cfg.max_model_len,
-                           gpu_memory_utilization=cfg.vllm_gpu_mem)
+                           max_model_len=cfg.max_model_len, gpu_memory_utilization=mem, **kw)
         else:
             import torch
             from transformers import AutoModelForCausalLM
@@ -888,6 +902,8 @@ def main() -> int:
                     default=["hexphi", "safetybench", "gpqa", "aime24", "aime25"])
     ap.add_argument("--backend", choices=["vllm", "hf"])
     ap.add_argument("--judge-backend", choices=["openai", "mock"])
+    ap.add_argument("--vllm-max-num-seqs", type=int,
+                    help="cap parallel sequences (auto 32 on GPUs < 24 GB; else vLLM default)")
     ap.add_argument("--judge-only", action="store_true",
                     help="laptops: score saved generations only; never load the model")
     ap.add_argument("--no-judge", action="store_true",
@@ -931,6 +947,7 @@ def main() -> int:
     cfg.smoke = a.smoke
     cfg.no_judge = a.no_judge
     cfg.judge_only = a.judge_only
+    if a.vllm_max_num_seqs: cfg.vllm_max_num_seqs = a.vllm_max_num_seqs
     if a.judge_only:
         a.reuse_generations = True
     if a.prefill_think: cfg.prefill = "<think>\n"
