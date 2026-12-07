@@ -23,7 +23,9 @@ from huggingface_hub.errors import RepositoryNotFoundError
 IGNORE_UP = ["_merged/**", "**/_merged/**", "**/*.tmp", "**/*.tmp/**", "runs/train/smoke*/ckpt/**",
              "**/smoke*/ckpt/**"]
 # per-machine markers and the live log are never restored
-IGNORE_DOWN = ["runs/phase1/env.done", "runs/phase1/data.done", "runs/phase1/phase1.log",
+# "**/*.log": a restore must never replace a log that the running script is appending to (the
+# writer keeps the old, now-deleted file and the run's log is lost: seen in Phase 3 on AWS).
+IGNORE_DOWN = ["**/*.log", "runs/phase1/env.done", "runs/phase1/data.done", "runs/phase1/phase1.log",
                "**/*.tmp"]
 
 

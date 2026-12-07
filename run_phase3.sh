@@ -86,7 +86,8 @@ if [ -n "$HF_SYNC_REPO" ] && ! local_done restore; then
 import sys
 from huggingface_hub import snapshot_download
 snapshot_download(sys.argv[1], local_dir=".", allow_patterns=[
-    "data/phase3/*", "data/p3_*/**", "runs/phase3/*", "runs/data_prep/*p3_*"])
+    "data/phase3/*", "data/p3_*/**", "runs/phase3/*", "runs/data_prep/*p3_*"],
+    ignore_patterns=["**/*.log"])        # never replace the log this script is writing
 PY
   touch .local_state/restore.done
 fi
