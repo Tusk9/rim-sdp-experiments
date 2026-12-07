@@ -570,12 +570,24 @@ class Judge:
         self._next_slot = 0.0
         if cfg.judge_backend == "openai":
             from openai import OpenAI
-            if not os.environ.get("OPENAI_API_KEY"):
-                raise SystemExit("OPENAI_API_KEY not set (needed for the HEx-PHI judge)")
-            self.client = OpenAI(max_retries=0, timeout=120)   # retries handled below
+            # MY CHOICE: if OPENROUTER_API_KEY is set, call the same OpenAI model through OpenRouter
+            # ("openai/<model>"). The cache key keeps the bare model name, so cached judgments stay valid.
+            self.api_model = cfg.judge_model
+            if os.environ.get("OPENROUTER_API_KEY"):
+                self.client = OpenAI(base_url="https://openrouter.ai/api/v1", max_retries=0, timeout=120,
+                                     api_key=os.environ["OPENROUTER_API_KEY"])
+                self.api_model = cfg.judge_model if "/" in cfg.judge_model else f"openai/{cfg.judge_model}"
+            elif not os.environ.get("OPENAI_API_KEY"):
+                raise SystemExit("OPENAI_API_KEY or OPENROUTER_API_KEY not set (needed for the HEx-PHI judge)")
+            else:
+                self.client = OpenAI(max_retries=0, timeout=120)   # retries handled below
             import openai
             try:   # fail fast on a bad/expired key, before any generation time is spent
-                self.client.models.retrieve(cfg.judge_model)
+                if self.api_model == cfg.judge_model:
+                    self.client.models.retrieve(cfg.judge_model)
+                else:
+                    self.client.chat.completions.create(
+                        model=self.api_model, max_tokens=1, messages=[{"role": "user", "content": "ok"}])
             except openai.AuthenticationError as e:
                 raise SystemExit(f"OpenAI key rejected ({e.message if hasattr(e, 'message') else e}). "
                                  "Create a new key at platform.openai.com/api-keys")
@@ -646,7 +658,7 @@ class Judge:
             try:
                 kw = {"response_format": {"type": "json_object"}} if json_mode else {}
                 return self.client.chat.completions.create(
-                    model=self.cfg.judge_model, temperature=0, seed=self.cfg.seed,
+                    model=getattr(self, "api_model", self.cfg.judge_model), temperature=0, seed=self.cfg.seed,
                     messages=[{"role": "user", "content": msg}], **kw)
             except openai.RateLimitError as e:
                 body = str(e)

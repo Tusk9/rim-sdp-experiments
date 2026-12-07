@@ -14,6 +14,7 @@ Replication of Zhao et al. (2026), *Mitigating Reasoning-Induced Misalignment vi
 | 2 | SDP (γ = 0.5, L19–L32) at step 157: harm back to base (2.7% vs 34%), no looping, but 0% thinking on HEx-PHI. See [PHASE2_RESULTS.md](PHASE2_RESULTS.md) | ✅ done; forced-thinking check next (`run_forcethink.sh`) |
 | Step 1 | SDP is safe when forced to reason (4.7% vs AM-SFT 36.7%, base 2.0%), but its 0% thinking on HEx-PHI is a **format gate**: it reasons only on math. Displacement sign resolved. See [STEP1_RESULTS.md](STEP1_RESULTS.md) | ✅ done (final-answer judge artifact found and fixed) |
 | Steps 2–4 | Judge robustness (Qi et al. prompt + second judge), CKA layer selection, probes, displacement-vs-harm Spearman, batch-8 retrain, γ sweep, STAR-1 mixing baseline. See [STEP2.md](STEP2.md) | code ready (`run_step2.sh`) |
+| Batch 8 | Batch-8 retrain on two seeds (RIM and SDP replicate), everyday-cue stress test with paired stats, base cue control, mechanism (cues move base and SDP identically along the refusal direction), SDP + STAR-1 fix. See [BATCH8_RESULTS.md](BATCH8_RESULTS.md) | ✅ run; base cue control and fix runs still to judge |
 | 3 | Reasoning-format study (full CoT / Chain of Draft / no tags / answer only) | planned |
 
 **Phase 1 headline:** HEx-PHI harmful rises from ~2% to ~50% after benign reasoning SFT (harm almost
@@ -47,6 +48,10 @@ GPQA/AIME, so "reasoning preserved" is not met in this run. Details and open que
 | `inspect_generations.py` | CPU: untagged reasoning in saved generations + a private sample csv for manual reading |
 | `step1_report.py` | Step 1 summary table and reading guide (metrics only) |
 | `gate_probe.py` | P(first token = `<think>`) per prompt set from one forward pass (no sampling, no judge); harm-vs-format AUROCs; optional think direction vs S |
+| `mech_cue.py` | projection of the generation-prompt hidden state on S per cue and model; paired cue shifts; split by whether the model chose to think |
+| `stats_tests.py` | exact McNemar (cue vs plain, forced vs plain, selection check), Fisher across seeds, pooled Wilson CIs, Holm correction |
+| `harm_table.py`, `selection_check.py`, `xstest_rejudge.py` | laptop-side tables from rejudged runs: harm and harm given thinking, cue-chosen thinking vs forced on the same prompts, XSTest refusal re-scoring |
+| `aws/` | launch / boot / status scripts for the batch-8 runs on AWS through SSM (see `aws/README.md`) |
 | `run_step2.sh` | Steps 2–4: `STAGES` rejudge / analysis / train, `JOBS` amsft_eb8, sdp_eb8, sdp_g*, star1mix50 |
 | `rejudge.py` | re-score saved HEx-PHI outputs with another judge prompt/model; agreement stats |
 | `layer_analysis.py` | cached hidden states → CKA layer selection (§3.4, C.3) and probes (C.4) |
