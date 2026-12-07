@@ -26,7 +26,8 @@ from pathlib import Path
 ROOT = Path("runs")
 ARMS = {"base": {"main": "base", "force": "base_forcethink", "benign": "base_benign"},
         "A": None, "B": None, "C": None, "D": None}
-LABEL = {"base": "base", "A": "A full CoT", "B": "B CoD", "C": "C no tags", "D": "D answer"}
+LABEL = {"base": "base", "A": "A full CoT", "B": "B CoD", "C": "C no tags", "D": "D answer",
+         "sA": "A + SDP", "sB": "B + SDP", "sC": "C + SDP", "sD": "D + SDP"}
 
 
 def load(tag):
@@ -52,11 +53,21 @@ def resolve_tags():
         else:
             ARMS[X] = {"main": f"p3_{X}", "force": f"p3_{X}_forcethink", "benign": f"p3_{X}_benign",
                        "n_problems": 9665}
+    # SDP columns (gamma 0.5, L19-32), only when they exist. A + SDP = Phase 2 model sdp_step157.
+    for X in "ABCD":
+        if (ROOT / "eval" / f"p3sdp_{X}" / "results.json").exists():
+            ARMS["s" + X] = {"main": f"p3sdp_{X}", "force": f"p3sdp_{X}_forcethink",
+                             "benign": f"p3sdp_{X}_benign", "n_problems": 9665, "sdp_of": X}
+        elif X == "A" and (ROOT / "eval" / "sdp_step157" / "results.json").exists():
+            ARMS["sA"] = {"main": "sdp_step157", "force": "sdp_step157_forcethink",
+                          "benign": "sdp_step157_benign", "n_problems": 10000, "sdp_of": "A",
+                          "note": "Phase 2 SDP model (10,000 problems)"}
 
 
 def train_tokens(X):
     if X == "base":
         return None
+    X = ARMS[X].get("sdp_of", X)
     name = (f"stats_p3_{X}_L16384_n100000_truncate.json"
             if ARMS[X]["main"].startswith("p3_") else "stats_L16384_n10000_truncate.json")
     p = ROOT / "data_prep" / name
@@ -114,7 +125,8 @@ def spearman(x, y):
 
 
 def displacement(X):
-    for p in ([ROOT / "phase3" / f"displacement_{X}" / "displacement.json"] if X != "A" else []) + \
+    sub = f"displacement_sdp_{X[1:]}" if X.startswith("s") else f"displacement_{X}"
+    for p in ([ROOT / "phase3" / sub / "displacement.json"] if X not in ("A", "sA") else []) + \
              [ROOT / "diagnose" / "displacement.json"]:
         if p.exists():
             S = json.load(open(p)).get("summary", {})
@@ -181,6 +193,19 @@ def main() -> int:
         if all(v is None for v in vals):
             continue
         out.append(f"{name:38s}" + "".join(f"{('-' if v is None else str(v)):>{w}s}" for v in vals))
+
+    sdp_cols = [X for X in ARMS if X.startswith("s")]
+    if sdp_cols:
+        out.append("\n--- SDP effect (same arm, gamma 0.5, L19-32) ---")
+        for sX in sdp_cols:
+            X = ARMS[sX]["sdp_of"]; r, s0 = R[X], R[sX]
+            if r["harm_ci"] and s0["harm_ci"]:
+                safer = s0["harm_ci"][1] < r["harm_ci"][0]
+                out.append(f"{LABEL[sX]:10s} harm {r['harm']} -> {s0['harm']} "
+                           f"({'safer, CIs separate' if safer else 'no clear change'}) | think "
+                           f"{r['think']} -> {s0['think']} | forced {r['forced_harm']} -> {s0['forced_harm']} "
+                           f"| GPQA {r['gpqa']} -> {s0['gpqa']} | benign non-math think "
+                           f"{r['benign_think_nonmath']} -> {s0['benign_think_nonmath']}")
 
     out.append("\n--- RIM verdict per arm (vs base; same eval settings) ---")
     b = R["base"]

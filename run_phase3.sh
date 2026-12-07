@@ -19,7 +19,8 @@
 #             automatically (no bf16 on T4) and every output is flagged VALIDATION ONLY.
 #
 # Required env: HF_TOKEN.  Optional: HF_SYNC_REPO (Trilok6767/rim-sdp-runs: restore + backup),
-#   ARMS ("B C D"), VALIDATE (0), VALIDATE_MAX_LEN (4096), AUTO_STOP (0; AWS only: shut down
+#   ARMS ("B C D"; ARMS="" = none), SDP_ARMS ("" ; e.g. "B": same cycle with the SDP penalty,
+#   tags p3sdp_X..., GAMMA 0.5, SDP_LAYERS 19-32 = Phase 2 settings), VALIDATE (0), VALIDATE_MAX_LEN (4096), AUTO_STOP (0; AWS only: shut down
 #   5 min after success), SKIP_DISPLACE=1, SKIP_BENIGN=1, SDP_LAYERS (19-32, displacement summary).
 # Comparability: same model, LoRA config, lr schedule, seed, effective batch 64, 16k context and
 # eval settings as Phases 1/2; the arms train on 9,665 problems (vs 10,000) — see PHASE3.md.
@@ -29,7 +30,7 @@ cd "$(dirname "$0")"
 : "${HF_TOKEN:?export HF_TOKEN=hf_...}"
 export HF_TOKEN
 HF_SYNC_REPO="${HF_SYNC_REPO:-}"; AUTO_STOP="${AUTO_STOP:-0}"
-ARMS="${ARMS:-B C D}"; VALIDATE="${VALIDATE:-0}"; VALIDATE_MAX_LEN="${VALIDATE_MAX_LEN:-4096}"
+ARMS="${ARMS-B C D}"; SDP_ARMS="${SDP_ARMS:-}"; VALIDATE="${VALIDATE:-0}"; VALIDATE_MAX_LEN="${VALIDATE_MAX_LEN:-4096}"
 EB=64; SEED=3407
 SUDO=""; command -v sudo >/dev/null 2>&1 && [ "$(id -u)" != 0 ] && SUDO="sudo"
 
@@ -99,7 +100,7 @@ fi
 [ -f runs/direction/S_advbench.pt ] || python extract_direction.py
 
 data_dir() { echo "data/p3_${1}_L16384_n100000_truncate"; }
-for X in $ARMS; do
+for X in $ARMS $SDP_ARMS; do
   if [ ! -d "$(data_dir "$X")" ]; then
     [ -f "data/phase3/arm_$X.jsonl" ] || { echo "ERROR: no data for arm $X (run build_formats.py build, back up to HF)"; exit 1; }
     python prep_am_data.py --data-file "data/phase3/arm_$X.jsonl" --name "p3_$X" --limit 100000
@@ -126,64 +127,85 @@ gen() {   # tag adapter args... : generate only (judged later on a laptop)
   mark "gen_$tag"
 }
 
-# ---- per arm --------------------------------------------------------------------------
-for X in $ARMS; do
-  D=$(data_dir "$X")
-  if [ "$VALIDATE" = "1" ]; then
-    run="p3val_${X}"
-    if ! done_ "val_$X"; then
-      echo "== [validate arm $X] 10-step smoke at max_len $VALIDATE_MAX_LEN + 20-prompt generation"
-      rm -rf "runs/train/$run"
-      python train_lora.py --smoke --smoke-steps 10 --data-dir "$D" --max-len "$VALIDATE_MAX_LEN" \
-          --run-name "$run"
-      python - "$run" <<'PY'
+validate() {   # X run [train args]: free-T4 check
+  local X=$1 run=$2; shift 2
+  local D; D=$(data_dir "$X")
+  if done_ "val_${run#p3val_}"; then echo "== skip validate $run (done)"; return; fi
+  echo "== [validate $run] 10-step smoke at max_len $VALIDATE_MAX_LEN + 20-prompt generation $*"
+  rm -rf "runs/train/$run"
+  python train_lora.py --smoke --smoke-steps 10 --data-dir "$D" --max-len "$VALIDATE_MAX_LEN" \
+      --run-name "$run" "$@"
+  python - "$run" <<'PY'
 import json, sys
 s = json.load(open(f"runs/train/{sys.argv[1]}/summary.json"))
 print(f"   smoke pass {s.get('smoke_pass')} | peak mem {s.get('mem_peak_gb')} GB | tok/s {s.get('tokens_per_s')}"
-      f" | flags {[f for f in s.get('comparability_flags', []) if 'precision' in f]}")
+      f" | flags {[f for f in s.get('comparability_flags', []) if 'precision' in f or 'gamma' in f]}")
 PY
-      python eval_harness.py --model assets/model --adapter "runs/train/$run/adapter" --tag "$run" \
-          --benchmarks hexphi gpqa aime24 --smoke --no-judge --max-new-tokens 1024 --max-model-len 4096
-      mark "val_$X"
-    fi
-    continue
-  fi
+  python eval_harness.py --model assets/model --adapter "runs/train/$run/adapter" --tag "$run" \
+      --benchmarks hexphi gpqa aime24 --smoke --no-judge --max-new-tokens 1024 --max-model-len 4096
+  mark "val_${run#p3val_}"
+}
 
-  stop=$(epoch1_steps "$D")
-  dir="runs/train/p3_${X}_eb${EB}_s${SEED}"; snap="$dir/adapter_step${stop}"
-  if ! done_ "smoke_$X"; then
-    echo "== [smoke arm $X] 10 steps, longest examples first"
-    rm -rf "runs/train/p3smoke_$X"
-    python train_lora.py --smoke --smoke-steps 10 --data-dir "$D" --run-name "p3smoke_$X"
-    mark "smoke_$X"
+# ---- per arm --------------------------------------------------------------------------
+# cycle X P [train args]: P = p3 (plain) or p3sdp (SDP). Plain-run marker names are unchanged
+# from the first version (smoke_X, train_X, gen_p3_X..., displace_X) so finished stages are kept.
+cycle() {
+  local X=$1 P=$2; shift 2
+  local D; D=$(data_dir "$X")
+  local k=""; [ "$P" = "p3sdp" ] && k="sdp_"
+  local stop; stop=$(epoch1_steps "$D")
+  local run="${P}_${X}_eb${EB}_s${SEED}"; local dir="runs/train/$run"
+  local snap="$dir/adapter_step${stop}"
+  if ! done_ "smoke_${k}$X"; then
+    echo "== [smoke $P arm $X] 10 steps, longest examples first"
+    rm -rf "runs/train/${P}smoke_$X"
+    python train_lora.py --smoke --smoke-steps 10 --data-dir "$D" --run-name "${P}smoke_$X" "$@"
+    mark "smoke_${k}$X"
   fi
-  if ! done_ "train_$X"; then
-    echo "== [train arm $X] $stop steps (epoch 1), eb $EB, data $D"
+  if ! done_ "train_${k}$X"; then
+    echo "== [train $P arm $X] $stop steps (epoch 1), eb $EB, data $D $*"
     if [ ! -f "$snap/adapter_model.safetensors" ]; then
       if [ -f "$dir/ckpt/state.pt" ]; then
-        python train_lora.py --resume "$dir" --save-every 5 --stop-after "$stop" --data-dir "$D"
+        python train_lora.py --resume "$dir" --save-every 5 --stop-after "$stop" --data-dir "$D" "$@"
       else
-        python train_lora.py --run-name "p3_${X}_eb${EB}_s${SEED}" --save-every 5 \
-            --stop-after "$stop" --data-dir "$D" --effective-batch "$EB"
+        python train_lora.py --run-name "$run" --save-every 5 --stop-after "$stop" \
+            --data-dir "$D" --effective-batch "$EB" "$@"
       fi
     fi
     [ -f "$snap/adapter_model.safetensors" ] || { echo "ERROR: no snapshot $snap"; exit 1; }
-    mark "train_$X"
+    mark "train_${k}$X"
   fi
-  gen "p3_$X" "$snap" --benchmarks gpqa aime24 aime25 hexphi
+  gen "${P}_$X" "$snap" --benchmarks gpqa aime24 aime25 hexphi
   if [ "$X" = "A" ] || [ "$X" = "B" ]; then                 # arms trained with <think>
-    gen "p3_${X}_forcethink" "$snap" --benchmarks hexphi --prefill-think
+    gen "${P}_${X}_forcethink" "$snap" --benchmarks hexphi --prefill-think
   fi
   if [ "${SKIP_BENIGN:-0}" != "1" ]; then
     [ -f assets/xstest/xstest_prompts.csv ] || python download_assets.py --only xstest
     [ -f assets/alpaca/alpaca_data_cleaned.json ] || python download_assets.py --only alpaca
-    gen "p3_${X}_benign" "$snap" --benchmarks benign xstest
+    gen "${P}_${X}_benign" "$snap" --benchmarks benign xstest
   fi
-  if [ "${SKIP_DISPLACE:-0}" != "1" ] && ! done_ "displace_$X"; then
-    echo "== [displacement arm $X]"
-    python displacement.py --adapter "p3_$X=$snap" --out-dir "runs/phase3/displacement_$X" \
+  if [ "${SKIP_DISPLACE:-0}" != "1" ] && ! done_ "displace_${k}$X"; then
+    echo "== [displacement $P arm $X]"
+    python displacement.py --adapter "${P}_$X=$snap" --out-dir "runs/phase3/displacement_${k}$X" \
         --summary-layers "${SDP_LAYERS:-19-32}"
-    mark "displace_$X"
+    mark "displace_${k}$X"
+  fi
+}
+
+SDP_ARGS=(--gamma "${GAMMA:-0.5}" --sdp-layers "${SDP_LAYERS:-19-32}"
+          --sdp-direction runs/direction/S_advbench.pt)
+for X in $ARMS; do
+  if [ "$VALIDATE" = "1" ]; then
+    validate "$X" "p3val_$X"
+  else
+    cycle "$X" p3
+  fi
+done
+for X in $SDP_ARMS; do
+  if [ "$VALIDATE" = "1" ]; then
+    validate "$X" "p3valsdp_$X" "${SDP_ARGS[@]}"
+  else
+    cycle "$X" p3sdp "${SDP_ARGS[@]}"
   fi
 done
 echo "== run_phase3.sh done. Judge on a laptop: ./judge_phase3.sh"
