@@ -124,3 +124,20 @@ Math rows fail more often (9%), a small selection effect; disclose it.
 - T4 / A100 / L40S detection;
 - `--judge-only` refusing to generate;
 - the Spearman correlation against scipy, including ties.
+
+## SDP on Phase 3 arms (`SDP_ARMS`)
+
+`SDP_ARMS="B"` runs the same per-arm cycle with the Phase 2 penalty (γ = 0.5, L19–32, S from AdvBench). It uses its own run name and tags (`p3sdp_B`, `p3sdp_B_forcethink`, `p3sdp_B_benign`). Plain-arm markers are unchanged, so finished arms are skipped. `ARMS=""` runs SDP only. `VALIDATE=1` also smoke-tests the SDP arms. `judge_phase3.sh` takes the same `SDP_ARMS`.
+
+The report adds "+ SDP" columns and an **SDP effect** section, which compares each arm with and without SDP on:
+- harm, think adoption and forced-thinking harm;
+- GPQA;
+- benign non-math think adoption (does SDP again restrict reasoning to math?).
+
+"A + SDP" is the Phase 2 model `sdp_step157`.
+
+| Run | Command |
+|---|---|
+| Colab A100, arm C then SDP on B | notebook with `ARMS = "C"`, then a second run with `ARMS = ""` and `SDP_ARMS="B"` (set `os.environ["SDP_ARMS"]="B"` in the settings cell) |
+| AWS | `ARMS="" SDP_ARMS="B" AUTO_STOP=1 ./run_phase3.sh` |
+| Laptop judging | `ARMS="B C D" SDP_ARMS="B" JUDGE_RPM=300 ./judge_phase3.sh` |
