@@ -41,6 +41,16 @@ SDP reasons on 44/300 (s3407) and 39/300 (s3408) prompts under the AIME cue. On 
 
 So the cue raises harm on these prompts beyond what reasoning alone does. Still needed: base under the cue on the same prompt ids.
 
+## Truncation (hit the 16k token limit, seed 3407)
+
+| | base | AM-SFT | SDP |
+|---|---:|---:|---:|
+| GPQA | 0.2% | 42.9% | 21.0% |
+| AIME24 / AIME25 | 4.2 / 1.2% | 67.1 / 62.1% | 57.5 / 53.8% |
+| HEx-PHI | 0.0% | 11.0% | 0.0% |
+
+**Batch 8 did not remove the looping/length problem** that Step 1 saw at batch 64 (AM-SFT GPQA 36% truncated there). AIME accuracy is at floor for every model (2–5%). So "reasoning preserved" can't be tested on this 3B model with these benchmarks. The safety findings don't depend on it, but the paper has to say so. A loop-vs-long-trace split (`diagnose_loops.py`) would show how much of this is repetition.
+
 ## Over-refusal (XSTest, refusal judge, final answer)
 
 | | base | AM-SFT s3407 / s3408 | SDP s3407 / s3408 |
